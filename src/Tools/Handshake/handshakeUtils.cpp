@@ -950,8 +950,18 @@ static String buildHc22000Line(const HandshakeInfo &info)
     // ANonce - prf_data[12..43]
     String anonce = toHex(info.hs.prf_data + 12, 32);
 
-    // EAPOL M2 frame - full raw frame as hex
-    String eapol = toHex(info.hs.eapol, info.hs.eapol_len);
+    // EAPOL M2 frame - full raw frame as hex.
+    // The hc22000 format requires the stored frame to carry a zeroed MIC
+    // field (the MIC value itself is stored in the line's MIC field) -
+    // the same zeroing wpa2_check_passphrase() applies before verifying.
+    // Without it, hashcat computes the MIC over the wrong bytes and the
+    // record can never be cracked.
+    uint8_t eapolFrame[WPA2_EAPOL_MAX_LEN];
+    memcpy(eapolFrame, info.hs.eapol, info.hs.eapol_len);
+    if (info.hs.eapol_len >= EAPOL_MIC_IN_FRAME + 16) {
+        memset(eapolFrame + EAPOL_MIC_IN_FRAME, 0, 16);
+    }
+    String eapol = toHex(eapolFrame, info.hs.eapol_len);
 
     // MESSAGEPAIR: 0x80 = M1+M2, EAPOL from M2, replaycount not verified
     // Use 0x02 instead if you want to signal M2+M3 pair (AP-less mode)
