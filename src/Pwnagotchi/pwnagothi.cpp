@@ -827,7 +827,23 @@ static void writeHashcatFile(FileWriteRequest *req) {
         logMessage("[Hashcat] malloc failed for eapol2Hex");
         return;
     }
-    toHex(eapol2Raw, eapol2RawLen, eapol2Hex);
+    // The hc22000 format requires the stored EAPOL frame to carry a
+    // zeroed MIC field (the MIC value itself is stored in the line's
+    // MIC field). Hex-encode a copy with the MIC field cleared,
+    // otherwise hashcat computes the MIC over the wrong bytes and the
+    // record can never be cracked.
+    uint8_t *eapol2Copy = (uint8_t *)malloc(eapol2RawLen);
+    if (!eapol2Copy) {
+        logMessage("[Hashcat] malloc failed for eapol2Copy");
+        free(eapol2Hex);
+        return;
+    }
+    memcpy(eapol2Copy, eapol2Raw, eapol2RawLen);
+    if (eapol2RawLen >= EAPOL_MIC_OFFSET + 16) {
+        memset(eapol2Copy + EAPOL_MIC_OFFSET, 0, 16);
+    }
+    toHex(eapol2Copy, eapol2RawLen, eapol2Hex);
+    free(eapol2Copy);
 
     File hcFile = FSYS.open(hcFilename, FILE_WRITE, true);
     if (!hcFile) {
