@@ -6,6 +6,7 @@
 #include "pwnagothi.h"
 #include "ui.h"
 #include "crypto.h"
+#include "recoverable_file.h"
 
 static String _encryptSensitiveData(uint64_t val, const String &secret) {
     String payload = String(val);
@@ -529,6 +530,40 @@ bool saveNewPersonality(){
 bool configChanged = false;
 uint8_t menu_display_mode = 0;  // 0=list, 1=grid
 
+static constexpr recoverable_file::Paths settingsPaths{
+    NEW_CONFIG_FILE, NEW_CONFIG_FILE ".bak", NEW_CONFIG_FILE ".tmp"
+};
+
+static recoverable_file::Status parseSettings(File &file, JsonDocument &config) {
+    config.clear();
+    const auto error = deserializeJson(config, file);
+    if (error == DeserializationError::NoMemory ||
+        (error == DeserializationError::EmptyInput && file.size() != 0))
+        return recoverable_file::Status::Unavailable;
+    if (error || !config.is<JsonObject>() || config.as<JsonObject>().size() == 0)
+        return recoverable_file::Status::Invalid;
+    // ArduinoJson accepts trailing content after the first object.
+    for (int next = file.read(); next >= 0; next = file.read()) {
+        if (next != ' ' && next != '\r' && next != '\n' && next != '\t')
+            return recoverable_file::Status::Invalid;
+    }
+    return file.position() == file.size() ? recoverable_file::Status::Valid
+                                          : recoverable_file::Status::Unavailable;
+}
+
+static bool persistSettings(const JsonDocument &config) {
+    if (config.overflowed()) return false;
+    String output;
+    if (serializeJsonPretty(config, output) != measureJsonPretty(config)) return false;
+    SD_LOCK();
+    const bool saved = recoverable_file::write(FSYS, settingsPaths, output, [](File &file) {
+        JsonDocument existing;
+        return parseSettings(file, existing);
+    });
+    SD_UNLOCK();
+    return saved;
+}
+
 bool initVars() {
     // create SD mutex to protect FSYS operations
     if (sdMutex == NULL) {
@@ -605,30 +640,17 @@ bool initVars() {
     originalMacAddress = macAddr;
     logMessage("Original MAC Address: " + macAddr);
     JsonDocument config;
+    const auto loaded = recoverable_file::load(FSYS, settingsPaths, [&config](File &file) {
+        return parseSettings(file, config);
+    });
 
-    if (FSYS.exists(NEW_CONFIG_FILE)) {
-        logMessage("Conf file found, loading data");
-        File file = FSYS.open(NEW_CONFIG_FILE, FILE_READ);
-        if (!file) {
-            logMessage("Failed to open config file");
-            return false;
+    if (loaded.path) {
+        if (loaded.path == settingsPaths.primary) logMessage("Config file found, loading data");
+        else {
+            logMessage(loaded.path == settingsPaths.backup ? "Recovered settings from backup"
+                                                          : "Recovered settings from interrupted save");
+            configChanged = true;
         }
-
-        DeserializationError error = deserializeJson(config, file);
-        file.close();
-
-        if (error) {
-            logMessage("deserializeJson() failed: ");
-            logMessage(error.c_str());
-            initColorSettings();
-            initUi();
-            drawInfoBox("CRITICALL ERROR!", "Config file is corrupted and will be recreated. All settings will be lost!","",  false, false);
-            delay(5000);
-            FSYS.remove(NEW_CONFIG_FILE);
-            ESP.restart();
-            return false;
-        }
-
         // Load each option, fallback to default if missing
         if (config["Hostname"].is<const char*>()) hostname = String(config["Hostname"].as<const char*>());
         else configChanged = true;
@@ -650,11 +672,8 @@ bool initVars() {
 
         if (config["pwned_ap"].is<uint16_t>()&& !config["system_stats_menu_mode"].is<uint8_t>()) pwned_ap = config["pwned_ap"];
         else if (config["pwned_ap"].is<String>()) {
-            uint16_t tmpVal = 0;
-            if (decryptStatsValue16(config["pwned_ap"].as<String>(), originalMacAddress, tmpVal)) {
-                pwned_ap = tmpVal;
-            }
-            if (tmpVal == 0 && !config["pwned_ap"].is<uint16_t>()) configChanged = true;
+            if (!decryptStatsValue16(config["pwned_ap"].as<String>(), originalMacAddress, pwned_ap))
+                configChanged = true;
         }
         else configChanged = true;
 
@@ -765,7 +784,7 @@ bool initVars() {
         if(config["lastSessionDeauths"].is<uint>()&& !config["system_stats_menu_mode"].is<uint8_t>()) lastSessionDeauths = config["lastSessionDeauths"].as<uint>();
         else if(config["lastSessionDeauths"].is<String>()) {
             // Try to decrypt if MAC is available
-            uint tmpVal = 0;
+            uint32_t tmpVal = 0;
             if (decryptStatsValue32(config["lastSessionDeauths"].as<String>(), originalMacAddress, tmpVal)) {
                 lastSessionDeauths = tmpVal;
             }
@@ -844,6 +863,12 @@ bool initVars() {
         else configChanged = true;
 
         if(config["lastSessionCaptures"].is<uint>()) lastSessionCaptures = config["lastSessionCaptures"].as<uint>();
+        else if (config["lastSessionCaptures"].is<String>()) {
+            uint32_t value = 0;
+            if (decryptStatsValue32(config["lastSessionCaptures"].as<String>(), originalMacAddress, value))
+                lastSessionCaptures = value;
+            else configChanged = true;
+        }
         else configChanged = true;
 
         if(config["check_inbox_at_startup"].is<bool>()) check_inbox_at_startup = config["check_inbox_at_startup"].as<bool>();
@@ -852,12 +877,30 @@ bool initVars() {
         if(configChanged) {
             logMessage("Config file missing values, will be updated");
         }
-    } else {
+    } else if (loaded.missing) {
         logMessage("Conf file not found, creating one");
         configChanged = true;
+    } else if (!loaded.unavailable && recoverable_file::quarantine(FSYS, settingsPaths)) {
+        // All copies are corrupt (not just unreadable): keep them as *.corrupt and boot with defaults
+        logMessage("All settings copies corrupt; moved to *.corrupt, using defaults");
+        initColorSettings();
+        initUi();
+        drawInfoBox("Settings corrupt", "Using defaults. Old file kept",
+                    "as m5gothi.conf.corrupt", true, false);
+        configChanged = true;
+    } else {
+        logMessage("Settings could not be read; preserving all copies");
+        initColorSettings();
+        initUi();
+        drawInfoBox("Settings read error", "Settings files preserved.",
+                    "Power off. Back up settings before repair.", false, true);
+        // Dev builds can continue after initVars returns false and later save defaults.
+        while (true) { delay(1000); }
     }
 
-    // Always update config with all required keys
+    if (!configChanged) return true;
+
+    // Update the loaded document so migrations retain keys from older versions.
     config["Hostname"] = hostname;
     config["sound"] = sound;
     config["brightness"] = brightness;
@@ -919,20 +962,16 @@ bool initVars() {
     config["menu_display_mode"] = menu_display_mode;
     config["system_stats_menu_mode"] = 1; // Always save in list mode, grid mode is just a display option
 
-    if (configChanged) {
-        logMessage("Config updated with missing/default values, saving...");
-        FConf = FSYS.open(NEW_CONFIG_FILE, FILE_WRITE, true);
-        if (FConf) {
-            String output;
-            serializeJsonPretty(config, output);
-            FConf.print(output);
-            FConf.close();
-            logMessage("Config saved successfully");
-        } else {
-            logMessage("Failed to open config file for writing");
-            return false;
+    for (const char *key : {"pwned_ap", "lastSessionDeauths", "lastSessionCaptures", "lastSessionTime",
+                            "lastSessionPeers", "allTimeDeauths", "allTimeEpochs", "allTimePeers", "allSessionTime"}) {
+        const char *value = config[key].as<const char *>();
+        if (!value || !*value) {
+            logMessage("Settings encryption failed; retained previous copy");
+            return true;
         }
     }
+    if (!persistSettings(config))
+        logMessage("Settings save failed; retained previous copy");
     logMessage("Loaded identity: " + pwngrid_indentity);
     return true;
 }
@@ -1041,20 +1080,8 @@ bool saveSettings(){
     // --- Write to disk ---
     logMessage("[settings] saveSettings: all fields validated, writing to disk");
 
-    FConf = FSYS.open(NEW_CONFIG_FILE, FILE_WRITE, false);
-    if (!FConf) {
-        logMessage("[settings] saveSettings: failed to open config file for writing");
-        return false;
-    }
-
-    String output;
-    serializeJsonPretty(config, output);
-    size_t written = FConf.print(output);
-    FConf.close();
-
-    if (written != output.length()) {
-        fLogMessage("[settings] saveSettings: write incomplete (%u of %u bytes)\n",
-                    (unsigned)written, (unsigned)output.length());
+    if (!persistSettings(config)) {
+        logMessage("[settings] saveSettings: write failed");
         return false;
     }
 

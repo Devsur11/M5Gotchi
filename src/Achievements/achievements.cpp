@@ -2,6 +2,7 @@
 #include "settings.h"
 #include "crypto.h"
 #include "logger.h"
+#include "../Settings/recoverable_file.h"
 #include <time.h>
 
 // Global achievements state
@@ -35,44 +36,44 @@ const std::vector<AchievementState>& achievements_get_all_states() {
     return g_achievements;
 }
 
-bool achievements_load() {
-    SD_LOCK();
-    if (!FSYS.exists(ACHIEVEMENTS_CONFIG_FILE)) {
-        SD_UNLOCK();
-        logMessage("Achievements config doesn't exist, using defaults");
-        return false;
-    }
+static constexpr recoverable_file::Paths achievementPaths{
+    ACHIEVEMENTS_CONFIG_FILE, ACHIEVEMENTS_CONFIG_FILE ".bak", ACHIEVEMENTS_CONFIG_FILE ".tmp"
+};
 
-    File f = FSYS.open(ACHIEVEMENTS_CONFIG_FILE, FILE_READ);
-    if (!f) {
-        SD_UNLOCK();
-        logMessage("Failed to open achievements config");
-        return false;
-    }
-
-    String encrypted_content = f.readString();
-    f.close();
-    SD_UNLOCK();
-
-    String device_mac = originalMacAddress;
+static recoverable_file::Status parseAchievements(File &file, JsonDocument &doc) {
+    using recoverable_file::Status;
+    const size_t size = file.size();
+    if (size == 0) return Status::Invalid;
+    const String encrypted = file.readString();
+    if (encrypted.length() != size) return Status::Unavailable;
     std::vector<uint8_t> decrypted;
-    
-    if (!pwngrid::crypto::decryptWithPassword(encrypted_content, device_mac, decrypted)) {
-        logMessage("Failed to decrypt achievements");
-        return false;
-    }
+    if (!pwngrid::crypto::decryptWithPassword(encrypted, originalMacAddress, decrypted))
+        return Status::Invalid;
 
-    // Parse JSON. JsonDocument allocates on the heap so this
-    // cannot overflow the Arduino loopTask stack.
-    String json_str((const char*)decrypted.data(), decrypted.size());
+    const auto error = deserializeJson(doc, decrypted.data(), decrypted.size());
+    if (error == DeserializationError::NoMemory) return Status::Unavailable;
+    if (error || !doc.is<JsonArray>() || doc.as<JsonArray>().size() == 0) return Status::Invalid;
+    return Status::Valid;
+}
 
+bool achievements_load() {
     JsonDocument doc;
-    DeserializationError err = deserializeJson(doc, json_str);
-    
-    if (err) {
-        logMessage("Failed to parse achievements JSON: " + String(err.c_str()));
+    SD_LOCK();
+    const auto loaded = recoverable_file::load(FSYS, achievementPaths, [&doc](File &file) {
+        return parseAchievements(file, doc);
+    });
+    if (!loaded.path && !loaded.missing && !loaded.unavailable) {
+        // Every copy is corrupt: keep them as *.corrupt so future saves aren't blocked
+        recoverable_file::quarantine(FSYS, achievementPaths);
+        logMessage("Achievements corrupt; moved to *.corrupt");
+    }
+    SD_UNLOCK();
+    if (!loaded.path) {
+        if (!loaded.missing && loaded.unavailable)
+            logMessage("Achievements could not be read; preserving all copies");
         return false;
     }
+    if (loaded.path != achievementPaths.primary) logMessage("Recovered achievements from saved copy");
 
     JsonArray arr = doc.as<JsonArray>();
     for (uint8_t i = 0; i < ACH_COUNT && i < arr.size(); i++) {
@@ -97,7 +98,7 @@ bool achievements_save() {
     }
 
     String json_str;
-    serializeJson(doc, json_str);
+    if (doc.overflowed() || serializeJson(doc, json_str) != measureJson(doc)) return false;
 
     // Encrypt using device MAC as secret
     String device_mac = originalMacAddress;
@@ -106,18 +107,13 @@ bool achievements_save() {
     String encrypted = pwngrid::crypto::encryptWithPassword(json_bytes, device_mac);
 
     SD_LOCK();
-    File f = FSYS.open(ACHIEVEMENTS_CONFIG_FILE, FILE_WRITE);
-    if (!f) {
-        SD_UNLOCK();
-        logMessage("Failed to open achievements config for writing");
-        return false;
-    }
-
-    size_t written = f.print(encrypted);
-    f.close();
+    const bool saved = recoverable_file::write(FSYS, achievementPaths, encrypted, [](File &file) {
+        JsonDocument existing;
+        return parseAchievements(file, existing);
+    });
     SD_UNLOCK();
 
-    if (written == 0) {
+    if (!saved) {
         logMessage("Failed to write achievements config");
         return false;
     }
