@@ -1314,6 +1314,7 @@ void drawInfoBox(String tittle, String info, String info2, bool canBeQuit, bool 
     if(canBeQuit){
       if(isOkPressed()){
         Sound(10000, 100, sound);
+        debounceDelay(); // wait for key release so Enter doesn't leak into the next screen
         return ;
       }
     } else {
@@ -1442,6 +1443,7 @@ void drawHintBox(const String &text, uint8_t hintID) {
     delay(10);
   }
 
+  debounceDelay(); // wait for key release so Enter doesn't leak into the next screen
   appRunning = false;
 }
 
@@ -5432,6 +5434,8 @@ void runApp(uint16_t appID){
       runApp(15);
       if (true) {
         SD_LOCK();
+        FSYS.remove(NEW_CONFIG_FILE ".tmp");
+        FSYS.remove(NEW_CONFIG_FILE ".bak");
         FSYS.remove(NEW_CONFIG_FILE);
         FSYS.remove("/M5Gotchi/uploaded.json");
         FSYS.remove("/M5Gotchi/cracked.json");
